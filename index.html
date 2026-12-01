@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BTC/USDT LSTM paper trading bot · bzUI</title>
+  <script>
+    // Apply the saved or OS theme before first paint to avoid a flash.
+    (function () {
+      try {
+        var saved = localStorage.getItem('bzui-theme');
+        var theme = saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch (e) { /* storage unavailable */ }
+    })();
+  </script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/bonezegei/bzUI/dist/bzui.min.css">
+  <style>
+    .btc-page { padding: var(--bz-space-6) var(--bz-space-4); }
+    .btc-card, .btc-net { padding: var(--bz-space-5); }
+    .btc-card { display: flex; flex-direction: column; gap: var(--bz-space-3); }
+    .btc-card .bz-chart canvas { display: block; width: 100%; }
+    .btc-controls { display: flex; flex-wrap: wrap; gap: var(--bz-space-3) var(--bz-space-4); align-items: center; }
+    .btc-controls label, .btc-controls > span { white-space: nowrap; }
+    .btc-controls select { width: auto; }
+    .btc-info { display: flex; flex-direction: column; gap: var(--bz-space-1); }
+    .btc-info p { margin: 0; }
+    /* Forecast series uses palette slot 2; pin it to blue in both themes. */
+    :root, :root[data-theme="dark"] { --bz-chart-color-2: #2563eb; }
+    #live-dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; display: inline-block; }
+    #live-dot[data-state="on"] { background: #16a34a; animation: live-pulse 1s infinite; }
+    #live-dot[data-state="error"] { background: #dc2626; }
+    @keyframes live-pulse { 50% { opacity: 0.35; } }
+    .btc-net { display: flex; flex-direction: column; gap: var(--bz-space-3); }
+    .btc-net-wrap { overflow-x: auto; }
+    #lstm-graph { width: 100%; min-width: 760px; height: auto; display: block; }
+    #lstm-graph .lg-edge { stroke: var(--bz-border, #94a3b8); stroke-width: 1.5; fill: none; }
+    #lstm-graph .lg-dashed { stroke-dasharray: 5 4; }
+    #lstm-graph .lg-weight { font-size: 12px; fill: var(--bz-text-muted, #64748b); }
+    #lstm-graph .lg-node rect { fill: var(--bz-surface, #ffffff); stroke: #2563eb; stroke-width: 1.5; }
+    #lstm-graph .lg-y rect { fill: #2563eb; }
+    #lstm-graph .lg-y .lg-label, #lstm-graph .lg-y .lg-sub { fill: #ffffff; }
+    #lstm-graph .lg-label { font-size: 14px; font-weight: 600; fill: var(--bz-text, #0f172a); }
+    #lstm-graph .lg-sub { font-size: 12px; fill: #2563eb; font-weight: 600; }
+    .ug-stage { position: relative; height: 420px; border: 1px solid var(--bz-border, #e5e7eb); border-radius: var(--bz-radius-md, 8px); overflow: hidden; touch-action: none; }
+    .ug-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+    .ug-canvas:focus-visible { outline: 2px solid var(--bz-focus-ring, #2563eb); outline-offset: -2px; }
+    .bot-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--bz-space-3); }
+    .bot-stat { border: 1px solid var(--bz-border, #e5e7eb); border-radius: var(--bz-radius-md, 8px); padding: var(--bz-space-3); }
+    .bot-stat span { display: block; color: var(--bz-text-muted, #64748b); }
+    .bot-stat strong { display: block; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+    .bot-table-wrap { overflow-x: auto; }
+    .bot-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    .bot-table th, .bot-table td { padding: var(--bz-space-2); border-bottom: 1px solid var(--bz-border, #e5e7eb); text-align: right; white-space: nowrap; }
+    .bot-table th:first-child, .bot-table td:first-child { text-align: left; }
+    .bot-table tbody tr[data-side="BUY"] td:nth-child(2) { color: #15803d; font-weight: 700; }
+    .bot-table tbody tr[data-side="SELL"] td:nth-child(2) { color: #b91c1c; font-weight: 700; }
+    .bot-controls input { width: 6rem; }
+  </style>
+</head>
+<body>
+  <main class="bz-container btc-page">
+    <header class="bz-flex bz-justify-between bz-items-center bz-wrap bz-gap-4 bz-mb-6">
+      <div>
+        <h1 class="bz-text-3xl bz-font-bold bz-m-0">BTC/USDT · LSTM paper trading bot</h1>
+        <p class="bz-text-muted bz-m-0">Binance public klines, the selected number of recent candles (up to 1000). Vertical lines mark the LSTM input window; the line after the last candle is the forecast.</p>
+      </div>
+    </header>
+
+    <section class="bz-card btc-card" aria-labelledby="t-chart">
+      <div class="btc-controls">
+        <h2 id="t-chart" class="bz-text-lg bz-font-semibold bz-m-0">Chart</h2>
+        <label class="bz-flex bz-items-center bz-gap-2">
+          <span>Style</span>
+          <select id="chart-type" class="bz-form-control">
+            <option value="candlestick" selected>Candlestick</option>
+            <option value="line">Line</option>
+            <option value="spline">Spline</option>
+          </select>
+        </label>
+        <label class="bz-flex bz-items-center bz-gap-2">
+          <span>Timeframe</span>
+          <select id="timeframe" class="bz-form-control">
+            <option value="1s" selected>1 second</option>
+            <option value="1m">1 minute</option>
+            <option value="5m">5 minutes</option>
+            <option value="15m">15 minutes</option>
+            <option value="1h">1 hour</option>
+            <option value="4h">4 hours</option>
+            <option value="1d">1 day</option>
+          </select>
+        </label>
+        <label class="bz-flex bz-items-center bz-gap-2">
+          <span>Data</span>
+          <select id="candle-count" class="bz-form-control">
+            <option value="100">100 candles</option>
+            <option value="300" selected>300 candles</option>
+            <option value="500">500 candles</option>
+            <option value="1000">1000 candles</option>
+          </select>
+        </label>
+        <label class="bz-flex bz-items-center bz-gap-2">
+          <span>Window size</span>
+          <select id="window-size" class="bz-form-control">
+            <option value="5">5 candles</option>
+            <option value="10">10 candles</option>
+            <option value="20" selected>20 candles</option>
+            <option value="30">30 candles</option>
+            <option value="60">60 candles</option>
+          </select>
+        </label>
+        <span class="bz-flex bz-items-center bz-gap-2"><span id="live-dot" data-state="idle"></span><span class="bz-text-muted">Live every 1s</span></span>
+      </div>
+      <div class="bz-chart"><canvas id="c-btc" aria-label="BTC/USDT chart with LSTM forecast"></canvas></div>
+      <div class="btc-info">
+        <p id="status" class="bz-text-muted" role="status"></p>
+        <p id="window-info" class="bz-text-muted"></p>
+        <p id="forecast" class="bz-font-semibold" role="status"></p>
+        <p id="accuracy" role="status"></p>
+      </div>
+      <p class="bz-text-muted bz-m-0">Educational demo only. A tiny LSTM on 1-second prices is not a trading signal.</p>
+    </section>
+
+    <section class="bz-card btc-card bz-mt-6" aria-labelledby="t-bot">
+      <h2 id="t-bot" class="bz-text-lg bz-font-semibold bz-m-0">Dummy account · paper trading only</h2>
+      <p class="bz-text-muted bz-m-0">Local JavaScript wallet. Starts with 10,000 USDT and 0 BTC; no exchange account, API keys, real orders, fees, or slippage.</p>
+      <div class="btc-controls bot-controls">
+        <span>Bot: <strong id="bot-status">Stopped</strong></span>
+        <button type="button" id="bot-start" class="bz-btn bz-btn-primary">Start</button>
+        <button type="button" id="bot-stop" class="bz-btn bz-btn-outline" disabled>Stop</button>
+        <button type="button" id="bot-reset" class="bz-btn bz-btn-outline">Reset account</button>
+        <label class="bz-flex bz-items-center bz-gap-2" for="bot-threshold">Signal threshold (±%)</label>
+        <input id="bot-threshold" class="bz-form-control" type="number" min="0" max="5" step="0.01" value="0.05">
+      </div>
+      <div class="bot-summary" aria-live="polite">
+        <div class="bot-stat"><span>Virtual USDT</span><strong id="bot-usdt">10,000.00</strong></div>
+        <div class="bot-stat"><span>Virtual BTC</span><strong id="bot-btc">0.00000000</strong></div>
+        <div class="bot-stat"><span>Total equity (USDT)</span><strong id="bot-equity">10,000.00</strong></div>
+        <div class="bot-stat"><span>Net PnL (USDT)</span><strong id="bot-pnl">+0.00</strong></div>
+        <div class="bot-stat"><span>Position</span><strong id="bot-position">Holding cash</strong></div>
+      </div>
+      <p id="bot-signal" class="bz-m-0" role="status">Signal: waiting for the next closed candle after Start.</p>
+      <p class="bz-text-muted bz-m-0">Each BUY spends all available virtual USDT; each SELL closes the full BTC position. A decision is made once per new closed candle using the final 20-step forecast price.</p>
+      <h3 class="bz-text-lg bz-font-semibold bz-m-0">Simulated trade history</h3>
+      <div class="bot-table-wrap">
+        <table class="bot-table">
+          <thead><tr><th>Closed candle (local time)</th><th>Side</th><th>Price (USDT)</th><th>BTC quantity</th><th>Forecast move</th><th>USDT balance</th><th>BTC balance</th><th>Equity (USDT)</th></tr></thead>
+          <tbody id="bot-trades"><tr><td colspan="8">No simulated trades yet.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="bz-card btc-net bz-mt-6" aria-labelledby="t-net">
+      <h2 id="t-net" class="bz-text-lg bz-font-semibold bz-m-0">Live LSTM network</h2>
+      <p class="bz-text-muted bz-m-0">One cell evaluated on the newest window. Values update every second; edge thickness follows the weight magnitude.</p>
+      <div class="btc-net-wrap">
+        <svg id="lstm-graph" viewBox="0 0 960 520" role="img" aria-label="Live LSTM cell graph with gate activations and weights"></svg>
+      </div>
+    </section>
+
+    <section class="bz-card btc-net bz-mt-6" aria-labelledby="t-unroll">
+      <h2 id="t-unroll" class="bz-text-lg bz-font-semibold bz-m-0">Unrolled LSTM cells</h2>
+      <p class="bz-text-muted bz-m-0">One cell per time step in the window, drawn as a force-directed network. Each cell's h and c feed the next cell, and the last cell feeds the forecast ŷ. Drag nodes, drag the background to pan, and scroll to zoom.</p>
+      <div class="bz-flex bz-items-center bz-gap-2 bz-wrap">
+        <button type="button" id="ug-out" class="bz-btn bz-btn-outline" aria-keyshortcuts="-">Zoom out</button>
+        <button type="button" id="ug-in" class="bz-btn bz-btn-outline" aria-keyshortcuts="+">Zoom in</button>
+        <button type="button" id="ug-reset" class="bz-btn bz-btn-outline" aria-keyshortcuts="0">Reset view</button>
+      </div>
+      <div class="ug-stage" id="ug-stage">
+        <canvas id="ug-canvas" class="ug-canvas" tabindex="0" role="img" aria-label="Unrolled LSTM network graph, one cell per window step"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <div id="ug-tip" class="bz-tooltip bz-chart-tooltip" aria-hidden="true" hidden></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
